@@ -1,0 +1,548 @@
+#+title: Python / Eglot troubleshooting checklist
+#+author: offline-packages
+#+language: en
+#+options: ':t toc:2 num:nil
+#+startup: showall
+
+This file is a self-contained checklist for a Python/Eglot setup on a target
+machine, originally written for *SLES 15 SP4 with Emacs 31.1*.  Work through the
+steps in order and tick each box.  The goal is to answer four questions:
+
+1. Is the *right Emacs* running, and is the coding starter loaded?
+2. Is Eglot using the *bundled Pyright*, and not a stale system server?
+3. Are the bundled Node and Ruff binaries present, and does the bundled
+   Pyright package start through that Node?
+4. If the server still exits, what exactly does its stderr/JSON-RPC log say?
+
+The expected end state is:
+
+#+begin_example
+Python LSP: eglot=available command=/home/USER/.emacs.d/bin/node/node /home/USER/.emacs.d/bin/pyright/langserver.index.js --stdio server=connected
+#+end_example
+
+* Checklist summary
+
+- [ ] Step 1: Record the environment
+- [ ] Step 2: Confirm the coding starter is loaded
+- [ ] Step 3: Confirm where Eglot comes from
+- [ ] Step 4: Confirm the Python server command
+- [ ] Step 5: Confirm the bundled tools run
+- [ ] Step 6: Reproduce and capture the Eglot logs
+- [ ] Step 7: Run the minimal =emacs -Q= test
+- [ ] Step 8: Match the failure to a fix
+- [ ] Step 9: Apply the fix and retest
+- [ ] Step 10: Collect diagnostics if it still fails
+
+* Step 1: Record the environment
+
+Run these in a shell on the target:
+
+#+begin_src shell
+emacs --version | head -1
+command -v emacs
+readlink -f "$(command -v emacs)"
+uname -m
+cat /etc/os-release | head -4
+ls -la ~/.emacs.d
+#+end_src
+
+Record the answers:
+
+| Item                     | Value |
+|--------------------------+-------|
+| Emacs version            |       |
+| Emacs binary path        |       |
+| Kernel architecture      |       |
+| OS / service pack        |       |
+| =~/.emacs.d/init.el= age |       |
+| Previous Emacs version   |       |
+
+Expected for this case:
+
+- =emacs --version= starts with =GNU Emacs 31.1=.
+- =uname -m= is =x86_64= if you use the bundled Node and Ruff binaries.
+  Pyright itself is pure JavaScript, but it runs on the bundled Node, and
+  both bundled executables are x86-64 only.  On =ppc64le= or =s390x= use
+  system/architecture-matched tools instead.
+- If Emacs is not 31.1, the shell is finding a different binary.  Use the
+  absolute path to the 31.1 binary for all following steps.
+
+In Emacs, check the running version:
+
+#+begin_src emacs-lisp
+(emacs-version)
+#+end_src
+
+* Step 2: Confirm the coding starter is loaded
+
+Open =~/.emacs.d/init.el= and look for these two lines.  They must *not* start
+with =;;=:
+
+#+begin_src emacs-lisp
+(load (expand-file-name "init-starter" user-emacs-directory) t t)
+(load (expand-file-name "init-starter-coding" user-emacs-directory) t t)
+#+end_src
+
+The rendered toolkit =init.el= does *not* auto-load the starters.  Without the
+second line there is no Python/Eglot/Pyright configuration at all, and Eglot
+falls back to its built-in default server list (which tries =pylsp= before
+Pyright).
+
+Check in Emacs:
+
+#+begin_src emacs-lisp
+(fboundp 'my/python-setup)
+(fboundp 'my/python-lsp-status)
+(boundp 'my/python-lsp-warned)
+#+end_src
+
+Expected: all three are non-nil.  If =my/python-lsp-status= is void, the
+target is running an old copy of =init-starter-coding.el=.  Copy the current
+=starters/coding.el= to =~/.emacs.d/init-starter-coding.el= or rebuild/reinstall
+the toolkit.
+
+Also confirm the starter is the updated one by checking for these fixes:
+
+#+begin_src emacs-lisp
+(boundp 'eglot-events-buffer-config)   ; Emacs 30+
+(and (boundp 'eglot-events-buffer-config)
+     (plist-get eglot-events-buffer-config :size))
+#+end_src
+
+Expected: on Emacs 31.1 the size is =1000000=, not =0=.  A zero-size events
+buffer is what made the original "bye bye" report so hard to diagnose.
+
+* Step 3: Confirm where Eglot comes from
+
+On Emacs 31.1 Eglot is built in.  It must not be shadowed by an old ELPA copy
+from the 27.2 installation.
+
+#+begin_src emacs-lisp
+(featurep 'eglot)
+(fboundp 'eglot-ensure)
+(locate-library "eglot")
+#+end_src
+
+Expected: =locate-library= returns a path inside the Emacs 31.1 installation,
+for example:
+
+#+begin_example
+/usr/share/emacs/31.1/lisp/progmodes/eglot.el.gz
+#+end_example
+
+Bad result:
+
+#+begin_example
+/home/USER/.emacs.d/elpa/eglot-1.26/eglot.el
+#+end_example
+
+An ELPA =eglot= (or a stale =eldoc=, =flymake=, =jsonrpc=, =project=, =xref=,
+or =seq=) can shadow the newer built-ins.  Audit the ELPA directory:
+
+#+begin_src shell
+ls ~/.emacs.d/elpa 2>/dev/null | grep -E '^(eglot|eldoc|flymake|jsonrpc|project|xref|seq|external-completion|refactor)-' || true
+#+end_src
+
+Recommended fix if anything is listed:
+
+#+begin_src shell
+# On the build machine, rebuild for the exact target version:
+./create-install.sh 31.1 --tools
+# Then run the new setup.sh on the target.  It moves the old elpa/ aside.
+#+end_src
+
+Manual last resort (only if you cannot rebuild):
+
+#+begin_src shell
+mkdir -p ~/.emacs.d/.backups/manual-elpa-shadow
+mv ~/.emacs.d/elpa/eglot-* \
+   ~/.emacs.d/elpa/eldoc-* \
+   ~/.emacs.d/elpa/flymake-* \
+   ~/.emacs.d/elpa/jsonrpc-* \
+   ~/.emacs.d/elpa/project-* \
+   ~/.emacs.d/elpa/xref-* \
+   ~/.emacs.d/elpa/seq-* \
+   ~/.emacs.d/elpa/external-completion-* \
+   ~/.emacs.d/elpa/refactor-* \
+   ~/.emacs.d/.backups/manual-elpa-shadow/ 2>/dev/null || true
+# Restart Emacs afterwards.
+#+end_src
+
+* Step 4: Confirm the Python server command
+
+In a Python buffer, run:
+
+#+begin_src emacs-lisp
+(my/python-lsp-status)
+(my/python-lsp-command)
+#+end_src
+
+Expected command:
+
+#+begin_example
+("/home/USER/.emacs.d/bin/node/node"
+ "/home/USER/.emacs.d/bin/pyright/langserver.index.js"
+ "--stdio")
+#+end_example
+
+Then inspect what Eglot would actually launch:
+
+#+begin_src emacs-lisp
+(eglot--guess-contact)
+#+end_src
+
+Expected shape:
+
+#+begin_example
+((python-mode python-ts-mode)
+ (transient . "/path/to/project/")
+ eglot-lsp-server
+ ("/home/USER/.emacs.d/bin/node/node"
+  "/home/USER/.emacs.d/bin/pyright/langserver.index.js"
+  "--stdio")
+ ("python" "python"))
+#+end_example
+
+*Failure branches:*
+
+- =my/python-lsp-command= is =nil=: neither bundled Pyright nor Ruff was found.
+  Go to Step 5.
+- The command contains =pylsp=, =pyls=, =pyright-langserver=, or =ruff= instead
+  of the bundled =node/node= path: the coding starter is not loaded, or the
+  =eglot-server-programs= Python entry was overwritten.  Go back to Step 2.
+- =eglot--guess-contact= signals an error: Eglot is not available or the
+  buffer is not in =python-mode= / =python-ts-mode=.
+
+List the candidates Emacs can see:
+
+#+begin_src emacs-lisp
+(executable-find "pylsp")
+(executable-find "pyls")
+(executable-find "pyright-langserver")
+(executable-find "node")
+(executable-find "ruff")
+#+end_src
+
+If a system =pylsp= exists and the starter is *not* loaded, Eglot will try it
+first.  That is the most common reason for a Python LSP buffer that dies
+immediately after Emacs 31.1 is installed.
+
+* Step 5: Confirm the bundled tools run
+
+Check the files:
+
+#+begin_src shell
+ls -la ~/.emacs.d/bin
+ls -la ~/.emacs.d/bin/node ~/.emacs.d/bin/pyright ~/.emacs.d/bin/ruff 2>/dev/null
+#+end_src
+
+Check the versions:
+
+#+begin_src shell
+~/.emacs.d/bin/node/node --version
+~/.emacs.d/bin/node/node ~/.emacs.d/bin/pyright/langserver.index.js --version
+~/.emacs.d/bin/ruff/ruff --version
+#+end_src
+
+Expected (versions may be newer):
+
+#+begin_example
+v24.22.3
+pyright 1.1.414
+ruff 0.17.6
+#+end_example
+
+*Failure branches:*
+
+- "No such file or directory": the toolkit was installed without =--tools=.
+  Rebuild with =./create-install.sh 31.1 --tools= and reinstall, or copy the
+  =tools/= tree to =~/.emacs.d/bin/= manually.
+- =Permission denied=: the filesystem is mounted =noexec=, or the executable
+  bit was lost.  Check =mount | grep "$HOME"= and fix the mount/exec bit.
+- =Exec format error= or =cannot execute binary file=: wrong architecture.
+  Check =uname -m= against the x86-64-only Node/Ruff bundle (Pyright is JS
+  and runs on that Node).
+- Node runs but Pyright fails with a missing shared library: run
+  =ldd ~/.emacs.d/bin/node/node= and check the loader error.  The SLES 15 SP4
+  glibc 2.31 is sufficient for the pinned Node 24 build; a self-built or
+  third-party Node may require a newer glibc.
+
+* Step 6: Reproduce and capture the Eglot logs
+
+Open a small Python file in a project.  Then:
+
+1. Shut down any existing server:
+
+   #+begin_src text
+   M-x eglot-shutdown
+   #+end_src
+
+2. Reconnect:
+
+   #+begin_src text
+   M-x eglot
+   #+end_src
+
+   or, if a server object already exists:
+
+   #+begin_src text
+   M-x eglot-reconnect
+   #+end_src
+
+3. Immediately capture the two logs:
+
+   #+begin_src text
+   M-x eglot-events-buffer
+   M-x eglot-stderr-buffer
+   #+end_src
+
+4. Also capture =*Messages*= and the status line:
+
+   #+begin_src text
+   M-x my/python-lsp-status
+   C-h e          ; *Messages*
+   #+end_src
+
+Copy the last 30-50 lines of each into the diagnostics file described in
+Step 10.
+
+What to look for:
+
+- *Events buffer*: JSON-RPC traffic.  If it is empty, the events buffer is
+  disabled (old starter with =:size 0=) or the client never connected.
+- *Stderr buffer*: Pyright's own startup log.  A healthy start contains lines
+  similar to:
+  #+begin_example
+  Pyright language server 1.1.414 starting
+  Server root directory: file:///...
+  Assuming Python version ...
+  Assuming Python platform ...
+  #+end_example
+- *A Python traceback*: a system =pylsp=/=pyls= was selected, not the bundled
+  Pyright.
+- *A Node error* (=Cannot find module=, =GLIBC=, =Exec format error=):
+  the bundled runtime cannot start Pyright.
+- *The literal text "bye bye"*: note whether it comes from the events buffer
+  or the stderr buffer, and include the lines immediately before it.  That is
+  the server's own exit message; the surrounding lines identify the server.
+
+* Step 7: Run the minimal =emacs -Q= test
+
+This removes the toolkit, the mirror, and all other packages from the picture.
+Start a clean Emacs:
+
+#+begin_src shell
+emacs -Q
+#+end_src
+
+Evaluate this in =*scratch*= (adjust the paths if your Emacs user directory is
+different):
+
+#+begin_src emacs-lisp
+(progn
+  (require 'eglot)
+  (setq eglot-sync-connect t)
+  (setq eglot-server-programs
+        `(((python-mode python-ts-mode)
+           ,(expand-file-name "~/.emacs.d/bin/node/node")
+           ,(expand-file-name "~/.emacs.d/bin/pyright/langserver.index.js")
+           "--stdio"))))
+#+end_src
+
+Create a test file:
+
+#+begin_src shell
+printf 'def hello(name: str) -> str:\n    return f"Hello {name}"\n' > /tmp/eglot-test.py
+#+end_src
+
+Then:
+
+#+begin_src text
+C-x C-f /tmp/eglot-test.py
+M-x eglot
+M-x eglot-events-buffer
+M-x eglot-stderr-buffer
+#+end_src
+
+Interpretation:
+
+- *Connects and shows capabilities*: the bundled server works.  The problem is
+  in the full config, a stale ELPA package, or the starter not being loaded.
+- *Exits in the same way*: the problem is the server, the bundled runtime, or
+  the target environment.  The stderr buffer now has the exact reason.
+
+Optional batch variant (saves the result to a file):
+
+#+begin_src shell
+emacs -Q --batch --eval '(progn
+  (require (quote eglot))
+  (setq eglot-sync-connect t)
+  (setq eglot-server-programs
+        `(((python-mode python-ts-mode)
+           ,(expand-file-name "~/.emacs.d/bin/node/node")
+           ,(expand-file-name "~/.emacs.d/bin/pyright/langserver.index.js")
+           "--stdio")))
+  (find-file "/tmp/eglot-test.py")
+  (apply (function eglot--connect) (eglot--guess-contact))
+  (accept-process-output nil 10)
+  (let ((server (eglot-current-server)))
+    (message "server=%S" server)
+    (when server
+      (message "events=%s" (with-current-buffer
+                             (jsonrpc-events-buffer server)
+                             (buffer-string))))))' > /tmp/eglot-minimal.log 2>&1
+#+end_src
+
+* Step 8: Match the failure to a fix
+
+| Symptom | Likely cause | Fix |
+|---------+--------------+-----|
+| =my/python-lsp-status= is void | Old =init-starter-coding.el= | Copy the current starter or rebuild the toolkit |
+| =eglot=missing | Eglot not available / not built in | Confirm Emacs 31.1; check =locate-library= |
+| =command=missing | No bundled Pyright/Ruff and no system tools | Reinstall with =--tools= or put tools on =PATH= |
+| Command shows =pylsp= / =pyls= | Starter not loaded, or system server shadows bundled Pyright | Uncomment the load lines; check =eglot--guess-contact= |
+| Events buffer empty | Old =:size 0= events config | Update starter or set =eglot-events-buffer-config= manually |
+| Stderr shows a Python traceback | A system Python LSP was selected | Force the bundled Pyright entry; remove/ignore system =pylsp= |
+| Stderr shows Node/GLIBC/Exec format | Bundled runtime cannot run | Check arch, glibc, executable bit, =ldd= |
+| Server connects but no definitions | Ruff fallback is active | Ensure Pyright is selected, not =ruff server= |
+| =Cannot open load file: transient= | Old starter on a mirror without magit | Update starter; transient is now optional |
+| Flymake "unknown key :error" | Old starter on Emacs 31 | Update starter; Ruff backend now uses =:panic= |
+| Server exits only in a large project | Project root / =pyrightconfig.json= / venv | Test with a tiny file; inspect stderr for config errors |
+
+* Step 9: Apply the fix and retest
+
+After changing the config, do a clean retest:
+
+1. Restart Emacs completely.
+2. Open a Python file.
+3. Run:
+
+   #+begin_src text
+   C-c p l
+   M-x eglot-events-buffer
+   M-x eglot-stderr-buffer
+   #+end_src
+
+4. Confirm the status line says =server=connected= and the events buffer
+   contains JSON-RPC messages.
+5. Confirm basic LSP features:
+   - =M-.= on a symbol jumps to its definition (Pyright).
+   - =M-?= finds references.
+   - =C-c p f= formats with Ruff.
+   - =C-c p d= shows diagnostics.
+   - =C-c p a= offers code actions.
+
+If =C-c p l= still says =server=not connected=, continue to Step 10.
+
+* Step 10: Collect diagnostics if it still fails
+
+Create a directory for the report:
+
+#+begin_src shell
+mkdir -p ~/eglot-report
+#+end_src
+
+Save the following to =~/eglot-report/summary.txt=:
+
+#+begin_src shell
+{
+  echo "== date =="; date -Iseconds
+  echo "== emacs =="; emacs --version | head -1
+  echo "== binary =="; command -v emacs; readlink -f "$(command -v emacs)"
+  echo "== arch =="; uname -m
+  echo "== os =="; cat /etc/os-release | head -4
+  echo "== elpa audit =="
+  ls ~/.emacs.d/elpa 2>/dev/null | grep -E '^(eglot|eldoc|flymake|jsonrpc|project|xref|seq|external-completion|refactor)-' || true
+  echo "== bin tree =="; ls -la ~/.emacs.d/bin 2>/dev/null || true
+  echo "== node =="; ~/.emacs.d/bin/node/node --version 2>&1 || true
+  echo "== pyright =="; ~/.emacs.d/bin/node/node ~/.emacs.d/bin/pyright/langserver.index.js --version 2>&1 || true
+  echo "== ruff =="; ~/.emacs.d/bin/ruff/ruff --version 2>&1 || true
+} > ~/eglot-report/summary.txt
+#+end_src
+
+From Emacs, evaluate and append:
+
+#+begin_src emacs-lisp
+(with-temp-file (expand-file-name "~/eglot-report/emacs-state.txt")
+  (insert (format "emacs-version: %S\n" (emacs-version)))
+  (insert (format "eglot-library: %S\n" (locate-library "eglot")))
+  (insert (format "eglot-feature: %S\n" (featurep 'eglot)))
+  (insert (format "eglot-ensure: %S\n" (fboundp 'eglot-ensure)))
+  (insert (format "python-setup: %S\n" (fboundp 'my/python-setup)))
+  (insert (format "lsp-status: %S\n" (fboundp 'my/python-lsp-status)))
+  (insert (format "lsp-command: %S\n" (ignore-errors (my/python-lsp-command))))
+  (insert (format "guess: %S\n" (ignore-errors (eglot--guess-contact))))
+  (insert (format "pylsp: %S\n" (executable-find "pylsp")))
+  (insert (format "pyls: %S\n" (executable-find "pyls")))
+  (insert (format "pyright-langserver: %S\n" (executable-find "pyright-langserver")))
+  (insert (format "node: %S\n" (executable-find "node")))
+  (insert (format "ruff: %S\n" (executable-find "ruff")))
+  (insert (format "events-config: %S\n"
+                  (and (boundp 'eglot-events-buffer-config)
+                       eglot-events-buffer-config))))
+#+end_src
+
+Copy the Eglot buffers into files.  In each buffer:
+
+#+begin_src text
+M-x eglot-events-buffer   ; then C-x h M-w, paste into events.txt
+M-x eglot-stderr-buffer   ; then C-x h M-w, paste into stderr.txt
+C-h e                     ; *Messages*, copy into messages.txt
+#+end_src
+
+Finally, include:
+
+- The exact text of the buffer that says "bye bye".
+- The 30 lines *before* that text.
+- The output of =C-c p l=.
+- The output of =M-: (eglot--guess-contact)=.
+- Whether =emacs -Q= minimal test from Step 7 connected.
+- The contents of =~/eglot-report/summary.txt= and =emacs-state.txt=.
+
+* Appendix A: Useful Emacs commands
+
+| Command | Purpose |
+|---------+---------|
+| =M-x my/python-lsp-status= / =C-c p l= | Show Eglot availability, selected command, connection state |
+| =M-x eglot= | Start Eglot in the current buffer |
+| =M-x eglot-reconnect= | Reconnect an existing server |
+| =M-x eglot-shutdown= | Stop the server |
+| =M-x eglot-events-buffer= | Show JSON-RPC traffic |
+| =M-x eglot-stderr-buffer= | Show the server's stderr |
+| =M-x eglot-stderr-buffer= / =M-x eglot-events-buffer= | Capture logs |
+| =M-x flymake-show-buffer-diagnostics= | Show Flymake diagnostics |
+| =M-x toggle-debug-on-error= | Get a backtrace for Elisp errors |
+
+* Appendix B: Manual events-buffer setting
+
+If the updated starter is not in place, set this in =*scratch*= and reconnect:
+
+#+begin_src emacs-lisp
+;; Emacs 30+ / Eglot 1.16+
+(setq eglot-events-buffer-config '(:size 1000000 :format full))
+;; Emacs 29.x only:
+;; (setq eglot-events-buffer-size 1000000)
+#+end_src
+
+Then:
+
+#+begin_src text
+M-x eglot-shutdown
+M-x eglot
+M-x eglot-events-buffer
+#+end_src
+
+* Appendix C: What "bye bye" usually means
+
+=bye bye= is not an Eglot message.  It is normally the last line of a language
+server's own stdout/stderr when the process exits.  The important evidence is
+therefore:
+
+1. Which buffer contains it: =events= or =stderr=.
+2. Which command was launched: see =M-: (eglot--guess-contact)=.
+3. The 20-50 lines immediately before it.
+
+If the command is a system =pylsp=/=pyls=, the Python LSP, not Eglot, is the
+process saying goodbye.  Loading the coding starter forces the bundled
+=node + pyright= command instead.  If the command is already the bundled
+Pyright, the stderr lines before =bye bye= identify why Node or Pyright exited.
